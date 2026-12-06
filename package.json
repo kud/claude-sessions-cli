@@ -29,7 +29,7 @@
     "test": "node --test test/smoke.test.mjs"
   },
   "dependencies": {
-    "@kud/ink-ui": "0.44.1",
+    "@kud/ink-ui": "0.47.0",
     "ink": "8.0.0",
     "ink-spinner": "5.0.0",
     "ink-text-input": "6.0.0",
