@@ -1971,6 +1971,22 @@ mkdirSync(CHATS_DIR, { recursive: true })
 
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms))
 
+// Ink's clear-on-narrow erases by logical line count, which under-erases once
+// the old frame's lines wrap at the new width. Inside the alternate screen a
+// full clear is free, so wipe it before Ink repaints.
+const clearScreenOnNarrow = () => {
+  let lastColumns = process.stdout.columns ?? 0
+  const onResize = () => {
+    const columns = process.stdout.columns ?? 0
+    if (columns < lastColumns) process.stdout.write("\x1b[2J\x1b[3J\x1b[H")
+    lastColumns = columns
+  }
+  process.stdout.prependListener("resize", onResize)
+  return () => {
+    process.stdout.off("resize", onResize)
+  }
+}
+
 const runBanner = async () => {
   const cols = process.stdout.columns ?? 80
 
@@ -2149,8 +2165,10 @@ if (process.argv[2] === "clean") {
   ]
   sessionPreload = Promise.resolve(mockSessions)
   process.stdout.write("\x1b[?1049h\x1b[2J\x1b[H\x1b[?25l")
+  const stopClearOnNarrow = clearScreenOnNarrow()
   const { waitUntilExit } = render(<App />, { exitOnCtrlC: true })
   await waitUntilExit()
+  stopClearOnNarrow()
   process.stdout.write("\x1b[2J\x1b[H\x1b[?1049l\x1b[2J\x1b[H\x1b[?25h")
 } else {
   let firstLaunch = true
@@ -2164,8 +2182,10 @@ if (process.argv[2] === "clean") {
       firstLaunch = false
     }
 
+    const stopClearOnNarrow = clearScreenOnNarrow()
     const { waitUntilExit } = render(<App />, { exitOnCtrlC: true })
     await waitUntilExit()
+    stopClearOnNarrow()
 
     process.stdout.write("\x1b[2J\x1b[H\x1b[?1049l\x1b[2J\x1b[H\x1b[?25h")
 
