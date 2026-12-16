@@ -1,11 +1,12 @@
-import React, { useState, useEffect, useMemo, useRef } from "react"
+import React, {
+  useState,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+} from "react"
 import { render, Box, Text, useInput, useApp, useWindowSize } from "ink"
-import {
-  FilterBar,
-  useAppKeys,
-  useFilterMode,
-  useListCursor,
-} from "@kud/ink-ui"
+import { FilterBar, useAppKeys, useFilterMode } from "@kud/ink-ui"
 import TextInput from "ink-text-input"
 import { readdir, stat } from "fs/promises"
 import {
@@ -29,6 +30,8 @@ import {
   toggleCleanRow,
 } from "./clean"
 import type { CleanItem, CleanState } from "./clean"
+import { fitHints, HINT_GAP } from "./hints"
+import type { HintPair } from "./hints"
 import { knownMeta, readPromptFrom, requestMeta } from "./transcripts"
 import type { TranscriptFile, TranscriptMeta } from "./transcripts"
 
@@ -722,16 +725,22 @@ const contextHints = (item: DisplayItem | undefined): [string, string][] => {
   return nav
 }
 
-const Hint = ({ pairs }: { pairs: [string, string][] }) => (
-  <Box gap={2}>
-    {pairs.map(([key, desc]) => (
-      <Box key={key} gap={1}>
-        <Text color="white">{key}</Text>
-        <Text dimColor>{desc}</Text>
-      </Box>
-    ))}
-  </Box>
-)
+// Every view indents its content by two cells on each side.
+const CONTENT_PADDING = 4
+
+const Hint = ({ pairs }: { pairs: HintPair[] }) => {
+  const { columns } = useWindowSize()
+  return (
+    <Box gap={HINT_GAP}>
+      {fitHints(pairs, columns - CONTENT_PADDING).map(([key, desc]) => (
+        <Box key={key} gap={1}>
+          <Text color="white">{key}</Text>
+          <Text dimColor>{desc}</Text>
+        </Box>
+      ))}
+    </Box>
+  )
+}
 
 const REASON_COLOR: Record<string, string> = {
   "ghost (directory deleted)": "red",
@@ -974,7 +983,8 @@ const App = () => {
     return () => clearInterval(id)
   }, [sessions])
 
-  const CHROME_ROWS = 10
+  // One row to spare: Ink also clears when a frame stops filling the terminal.
+  const CHROME_ROWS = 11
   // "New chat" is followed by a blank row.
   const listHeight = Math.max(1, rows - CHROME_ROWS - (tab === "chat" ? 1 : 0))
 
@@ -982,9 +992,28 @@ const App = () => {
   // The filter needs the cursor to reset on a new term, but the cursor needs
   // the filtered length, so the reset reaches forward through a ref.
   const resetCursor = useRef(() => {})
+
+  // Several keys can arrive before the next render. The cursor is therefore also
+  // kept in a ref, and a key that acts on a row is ignored while the rows
+  // themselves are about to change, rather than land on the wrong session.
+  const [cursor, setCursorState] = useState(savedState.cursor)
+  const liveCursor = useRef(cursor)
+  const listChanging = useRef(false)
+  useLayoutEffect(() => {
+    listChanging.current = false
+  })
+  const setCursor = (next: number | ((current: number) => number)) => {
+    liveCursor.current =
+      typeof next === "function" ? next(liveCursor.current) : next
+    setCursorState(liveCursor.current)
+  }
+
   const filter = useFilterMode({
     isActive: isListActive,
-    onChange: () => resetCursor.current(),
+    onChange: () => {
+      listChanging.current = true
+      resetCursor.current()
+    },
   })
   const search = filter.term ?? ""
 
@@ -1004,11 +1033,18 @@ const App = () => {
   )
 
   // ↑↓ always walk the list; j/k only when they are not letters in the term.
-  const { cursor, setCursor } = useListCursor(displayItems.length, {
-    initial: savedState.cursor,
-    vimKeys: !filter.typing,
-    isActive: isListActive,
-  })
+  useInput(
+    (input, key) => {
+      const last = Math.max(0, displayItems.length - 1)
+      if (key.upArrow || (input === "k" && !filter.typing))
+        setCursor((c) => Math.max(0, c - 1))
+      if (key.downArrow || (input === "j" && !filter.typing))
+        setCursor((c) => Math.min(last, c + 1))
+    },
+    { isActive: isListActive },
+  )
+  const itemUnderCursor = () =>
+    listChanging.current ? undefined : displayItems[liveCursor.current]
   resetCursor.current = () => setCursor(0)
 
   const view = useRef({
@@ -1095,6 +1131,12 @@ const App = () => {
     }
   }, [])
 
+  const moveTarget =
+    sessions?.find(
+      (s) => moveSessionSel && sessionKey(s) === sessionKey(moveSessionSel),
+    ) ?? moveSessionSel
+  const moveLabel = moveTarget?.unread ? "reading…" : moveTarget?.label
+
   const target = sessions?.find((s) => sessionKey(s) === targetKey) ?? null
   const openOn = (
     session: Session,
@@ -1155,26 +1197,18 @@ const App = () => {
 
   const cycleTab = (dir: 1 | -1) => {
     const next = TABS[(TABS.indexOf(tab) + dir + TABS.length) % TABS.length]!
+    listChanging.current = true
     setTab(next)
     filter.clear()
     setCodeFilter("all")
   }
 
   const doOpen = (session: Session) => {
-    savedState = { tab, cursor }
-    const isChat = session.type === "chat"
+    savedState = { tab, cursor: liveCursor.current }
     pendingAction = {
-      type: isChat
-        ? session.claudeProjectDir
-          ? "open"
-          : "new"
-        : session.sessionId
-          ? "resume"
-          : session.claudeProjectDir
-            ? "open"
-            : "new",
+      type: session.sessionId ? "resume" : "new",
       dir: session.dir,
-      sessionId: !isChat ? session.sessionId : undefined,
+      sessionId: session.sessionId,
     }
     exit()
   }
@@ -1192,7 +1226,7 @@ const App = () => {
       if (key.tab) cycleTab(1)
 
       if (key.return) {
-        const item = displayItems[cursor]
+        const item = itemUnderCursor()
         if (!item) return
         if (item.kind === "new") {
           setMode("new")
@@ -1204,12 +1238,14 @@ const App = () => {
         }
       }
       if (input === " ") {
-        const item = displayItems[cursor]
+        const item = itemUnderCursor()
+        if (item?.kind === "header" || item?.kind === "tag-header")
+          listChanging.current = true
         if (item?.kind === "header") toggleExpand(item.dir)
         if (item?.kind === "tag-header") toggleExpandTag(item.label)
       }
       if (input === "d") {
-        const item = displayItems[cursor]
+        const item = itemUnderCursor()
         if (item?.kind === "session") openOn(item.session, "confirm-delete")
         if (item?.kind === "header") {
           const groupSessions = sessions!.filter((s) => s.dir === item.dir)
@@ -1222,7 +1258,7 @@ const App = () => {
         }
       }
       if (input === "r") {
-        const item = displayItems[cursor]
+        const item = itemUnderCursor()
         if (
           item?.kind === "session" &&
           (item.session.type === "chat" || item.session.sessionId)
@@ -1232,7 +1268,7 @@ const App = () => {
         }
       }
       if (input === "f") {
-        const item = displayItems[cursor]
+        const item = itemUnderCursor()
         const dir =
           item?.kind === "session" && item.session.type === "chat"
             ? item.session.dir
@@ -1240,7 +1276,7 @@ const App = () => {
         if (dir) spawnSync("open", [dir])
       }
       if (input === "m") {
-        const item = displayItems[cursor]
+        const item = itemUnderCursor()
         if (item?.kind === "session" && item.session.hasClaudeMd) {
           try {
             const content = readFileSync(
@@ -1254,7 +1290,7 @@ const App = () => {
         }
       }
       if (input === "p") {
-        const item = displayItems[cursor]
+        const item = itemUnderCursor()
         if (item?.kind === "session" && item.session.type === "chat") {
           toggleSessionPin(item.session.dir)
           updateSessions((prev) =>
@@ -1265,13 +1301,14 @@ const App = () => {
         }
       }
       if (input === "t") {
-        const item = displayItems[cursor]
+        const item = itemUnderCursor()
         if (item?.kind === "session" && item.session.type === "chat") {
           setTagValue(item.session.tag ?? "")
           openOn(item.session, "tag")
         }
       }
       if (input === "n" && tab === "code") {
+        listChanging.current = true
         setCodeFilter((f) => (f === "all" ? "named" : "all"))
         setCursor(0)
       }
@@ -1282,7 +1319,7 @@ const App = () => {
         findCleanItems().then(setCleanItems)
       }
       if (input === "M") {
-        const item = displayItems[cursor]
+        const item = itemUnderCursor()
         if (
           item?.kind === "session" &&
           item.session.type === "code" &&
@@ -1432,6 +1469,8 @@ const App = () => {
 
   useInput(
     (input, key) => {
+      if (input === "n" || key.escape) setMode("move-dest")
+      if (moveTarget?.unread) return
       if (input === "y" && moveSessionSel?.sessionId && moveToDir) {
         const result = moveSession(
           moveSessionSel.sessionId,
@@ -1442,7 +1481,6 @@ const App = () => {
         if (result.ok) void reload()
         setMode("move-done")
       }
-      if (input === "n" || key.escape) setMode("move-dest")
     },
     { isActive: mode === "move-confirm" },
   )
@@ -1726,7 +1764,7 @@ const App = () => {
       const { start, items } = windowed(rows, wizCursor, listHeight)
       return (
         <Box flexDirection="column" paddingX={2}>
-          {moveHeader(moveSessionSel?.label)}
+          {moveHeader(moveLabel)}
           <Text dimColor>in {browseDir.replace(HOME, "~")}</Text>
           <Box flexDirection="column" marginTop={1}>
             {items.map((row, vi) => {
@@ -1835,7 +1873,7 @@ const App = () => {
           <Text>
             Move{" "}
             <Text color={SEL_COLOR} bold>
-              {moveSessionSel.label}
+              {moveLabel}
             </Text>
             ?
           </Text>
@@ -2310,6 +2348,7 @@ if (process.argv[2] === "clean") {
     if (!pendingAction) break
 
     const { type, dir, sessionId, name } = pendingAction
+    const isNewFolder = !existsSync(dir)
     mkdirSync(dir, { recursive: true })
     if (type === "new" && name) {
       const claudeMdPath = join(dir, "CLAUDE.md")
@@ -2319,14 +2358,13 @@ if (process.argv[2] === "clean") {
     const args =
       type === "resume" && sessionId
         ? ["--resume", sessionId]
-        : type === "open"
-          ? ["--continue"]
-          : name
-            ? ["--name", name]
-            : []
+        : name
+          ? ["--name", name]
+          : []
     spawnSync("claude", args, { stdio: "inherit" })
 
-    if (type === "new") {
+    // Only a folder made for this chat is taken back when nothing was said.
+    if (type === "new" && isNewFolder) {
       const claudeProjectDir = join(CLAUDE_PROJECTS, toProjectDirName(dir))
       const hasConversation = await hasPrompt(claudeProjectDir)
       if (!hasConversation) {

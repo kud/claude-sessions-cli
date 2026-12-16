@@ -40,7 +40,7 @@ export const createSandbox = () => {
     const path = join(bin, name)
     writeFileSync(
       path,
-      `#!/bin/sh\nprintf '%s\\t%s\\n' "${name}" "$*" >> "${callsFile}"\n${body}\n`,
+      `#!/bin/sh\nprintf '%s\\t%s\\t%s\\n' "${name}" "$(pwd -P)" "$*" >> "${callsFile}"\n${body}\n`,
     )
     chmodSync(path, 0o755)
   }
@@ -67,6 +67,16 @@ export const createSandbox = () => {
       JSON.stringify({ projects: registered }),
     )
   saveRegistry()
+
+  const calls = (name) =>
+    existsSync(callsFile)
+      ? readFileSync(callsFile, "utf8")
+          .replace(/\n$/, "")
+          .split("\n")
+          .map((entry) => entry.split("\t"))
+          .filter(([called]) => called === name)
+          .map(([, cwd, args]) => ({ cwd, args }))
+      : []
 
   return {
     home,
@@ -95,15 +105,9 @@ export const createSandbox = () => {
       Object.keys(
         JSON.parse(readFileSync(join(home, ".claude.json"), "utf8")).projects,
       ),
-    calls: (name) =>
-      existsSync(callsFile)
-        ? readFileSync(callsFile, "utf8")
-            .trimEnd()
-            .split("\n")
-            .map((entry) => entry.split("\t"))
-            .filter(([called]) => called === name)
-            .map(([, args]) => args)
-        : [],
+    calls: (name) => calls(name).map(({ args }) => args),
+    // Where each `claude` was started, and how.
+    launches: () => calls("claude"),
     dispose: () => rmSync(home, { recursive: true, force: true }),
   }
 }
