@@ -1,39 +1,16 @@
 import assert from "node:assert/strict"
-import { mkdirSync, truncateSync, writeFileSync } from "node:fs"
+import { mkdirSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { test } from "node:test"
-import { createSandbox, titleLine, userLine } from "./support/sandbox.mjs"
-import { KEY, openTerminal } from "./support/terminal.mjs"
-
-const DAY = 86_400
-// A sparse tail: no disk used, but long enough to scan that the app is still
-// reading this transcript while the test acts.
-const SLOW_BYTES = 6 * 1024 ** 3
-
-const withApp = async (setup, run, options = {}) => {
-  const sandbox = createSandbox()
-  let terminal
-  try {
-    const context = setup(sandbox)
-    terminal = openTerminal({ sandbox, ...options })
-    await run(terminal, sandbox, context)
-  } finally {
-    await terminal?.close()
-    sandbox.dispose()
-  }
-}
-
-const writeSlowSession = (sandbox, cwd, id, title) => {
-  const path = sandbox.writeSession(cwd, id, titleLine(title))
-  truncateSync(path, SLOW_BYTES)
-  return path
-}
-
-const isReading = (text) => text.includes("reading titles")
-const steps = async (terminal, key, count) => {
-  for (let i = 0; i < count; i++) terminal.send(key)
-  await terminal.settle()
-}
+import {
+  DAY,
+  isReading,
+  steps,
+  withApp,
+  writeSlowSession,
+} from "./support/app.mjs"
+import { userLine } from "./support/sandbox.mjs"
+import { KEY } from "./support/terminal.mjs"
 
 const addGhosts = (sandbox, count) =>
   Array.from({ length: count }, (_, i) => {
