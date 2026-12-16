@@ -8,7 +8,7 @@ import React, {
 import { render, Box, Text, useInput, useApp, useWindowSize } from "ink"
 import { FilterBar, useAppKeys, useFilterMode } from "@kud/ink-ui"
 import TextInput from "ink-text-input"
-import { readdir, stat } from "fs/promises"
+import { readdir, readFile, stat } from "fs/promises"
 import {
   existsSync,
   mkdirSync,
@@ -20,6 +20,7 @@ import { basename, join, dirname } from "path"
 import { spawnSync, execSync } from "child_process"
 import { homedir } from "os"
 import { randomUUID } from "crypto"
+import { setImmediate as nextTurn } from "timers/promises"
 import {
   cleanRows,
   initialCleanState,
@@ -527,21 +528,34 @@ const ensureClaudeJsonProject = (dir: string) => {
   } catch {}
 }
 
-const analyzeSessionMove = (
+type MoveAnalysis = { lineCount: number; embeddedRefs: number }
+
+const ANALYSIS_SLICE = 4 * 1024 * 1024
+
+// Hands the event loop back between slices, so keys keep working on a large
+// transcript.
+const analyzeSessionMove = async (
   sessionId: string,
   fromDir: string,
-): { lineCount: number; embeddedRefs: number } => {
+): Promise<MoveAnalysis> => {
   try {
-    const srcPath = join(
-      CLAUDE_PROJECTS,
-      toProjectDirName(fromDir),
-      `${sessionId}.jsonl`,
+    const content = await readFile(
+      join(CLAUDE_PROJECTS, toProjectDirName(fromDir), `${sessionId}.jsonl`),
     )
-    const lines = readFileSync(srcPath, "utf8")
-      .split("\n")
-      .filter((l) => l.trim())
+    let lineCount = 0
     let embeddedRefs = 0
-    for (const line of lines) {
+    let sliceStart = 0
+    for (let start = 0; start < content.length;) {
+      const newline = content.indexOf("\n", start)
+      const end = newline === -1 ? content.length : newline
+      const line = content.toString("utf8", start, end)
+      start = end + 1
+      if (start - sliceStart > ANALYSIS_SLICE) {
+        sliceStart = start
+        await nextTurn()
+      }
+      if (!line.trim()) continue
+      lineCount++
       const occurrences = line.split(fromDir).length - 1
       let cwd: unknown
       try {
@@ -549,7 +563,7 @@ const analyzeSessionMove = (
       } catch {}
       embeddedRefs += Math.max(0, occurrences - (cwd === fromDir ? 1 : 0))
     }
-    return { lineCount: lines.length, embeddedRefs }
+    return { lineCount, embeddedRefs }
   } catch {
     return { lineCount: 0, embeddedRefs: 0 }
   }
@@ -949,10 +963,8 @@ const App = () => {
   )
   const [moveDestInput, setMoveDestInput] = useState("")
   const [browseDir, setBrowseDir] = useState<string>(HOME)
-  const [moveAnalysis, setMoveAnalysis] = useState<{
-    lineCount: number
-    embeddedRefs: number
-  } | null>(null)
+  const [moveAnalysis, setMoveAnalysis] = useState<MoveAnalysis | null>(null)
+  const analysisCount = useRef(0)
   const [moveResult, setMoveResult] = useState<{
     ok: boolean
     error?: string
@@ -1411,10 +1423,14 @@ const App = () => {
   const goToMoveConfirm = (toDir: string) => {
     if (!moveSessionSel?.sessionId) return
     setMoveToDir(toDir)
-    setMoveAnalysis(
-      analyzeSessionMove(moveSessionSel.sessionId, moveSessionSel.dir),
-    )
+    setMoveAnalysis(null)
     setMode("move-confirm")
+    const analysis = ++analysisCount.current
+    void analyzeSessionMove(moveSessionSel.sessionId, moveSessionSel.dir).then(
+      (result) => {
+        if (analysis === analysisCount.current) setMoveAnalysis(result)
+      },
+    )
   }
 
   useInput(
@@ -1470,7 +1486,8 @@ const App = () => {
   useInput(
     (input, key) => {
       if (input === "n" || key.escape) setMode("move-dest")
-      if (moveTarget?.unread) return
+      // The screen must first say what moves, and what the move leaves behind.
+      if (moveTarget?.unread || !moveAnalysis) return
       if (input === "y" && moveSessionSel?.sessionId && moveToDir) {
         const result = moveSession(
           moveSessionSel.sessionId,
@@ -1883,7 +1900,7 @@ const App = () => {
           </Box>
           <Box flexDirection="column" marginTop={1}>
             <Text dimColor>
-              rewrites cwd on {moveAnalysis?.lineCount ?? 0} lines · updates{" "}
+              rewrites cwd on {moveAnalysis?.lineCount ?? "…"} lines · updates{" "}
               {CLAUDE_JSON.replace(HOME, "~")}
             </Text>
             {refs > 0 && (

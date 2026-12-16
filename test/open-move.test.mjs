@@ -171,6 +171,10 @@ test("moves the selected session while titles load, then opens it there", () =>
       await terminal.press("\r")
       assert.match(terminal.text(), /Move needle two/)
       assert.match(terminal.text(), /to ~\/work\/target/)
+      await terminal.waitFor(
+        (text) => /rewrites cwd on 2 lines/.test(text),
+        "the line count",
+      )
       await terminal.press("y")
       await terminal.waitFor((text) => text.includes("✓ moved"), "the move")
 
