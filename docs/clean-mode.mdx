@@ -20,8 +20,16 @@ Clean mode is available two ways:
   ```
 
 Both scan `~/.claude.json` and `~/.claude/projects/`, group the issues found by
-type, and let you select which categories to remove. **Nothing is deleted
-without an explicit `y` confirmation.**
+type, and let you pick what to remove. **Nothing is deleted without an explicit
+`y` confirmation.**
+
+Everything starts selected. `↑` and `↓` walk the list, which scrolls when it is
+taller than the terminal. `space` toggles one entry, or a whole group from its
+heading, and `a` toggles everything. The top line counts what is selected,
+off-screen entries included.
+
+Entries are checked again on `y`: a project that came back since the scan is
+left alone, and so is a history folder that two registered paths share.
 
 ## 🔍 What it finds
 

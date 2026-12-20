@@ -1,13 +1,14 @@
-import React, { useState, useEffect, useMemo, useRef } from "react"
+import React, {
+  useState,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+} from "react"
 import { render, Box, Text, useInput, useApp, useWindowSize } from "ink"
-import {
-  FilterBar,
-  useAppKeys,
-  useFilterMode,
-  useListCursor,
-} from "@kud/ink-ui"
+import { FilterBar, useAppKeys, useFilterMode } from "@kud/ink-ui"
 import TextInput from "ink-text-input"
-import { readdir, stat } from "fs/promises"
+import { readdir, readFile, stat } from "fs/promises"
 import {
   existsSync,
   mkdirSync,
@@ -19,6 +20,21 @@ import { basename, join, dirname } from "path"
 import { spawnSync, execSync } from "child_process"
 import { homedir } from "os"
 import { randomUUID } from "crypto"
+import { setImmediate as nextTurn } from "timers/promises"
+import {
+  cleanRows,
+  initialCleanState,
+  moveClean,
+  runClean,
+  selectedCleanItems,
+  toggleAllClean,
+  toggleCleanRow,
+} from "./clean"
+import type { CleanItem, CleanState } from "./clean"
+import { fitHints, HINT_GAP } from "./hints"
+import type { HintPair } from "./hints"
+import { knownMeta, readPromptFrom, requestMeta } from "./transcripts"
+import type { TranscriptFile, TranscriptMeta } from "./transcripts"
 
 const HOME = homedir()
 const DEFAULT_CONFIG_DIR = join(HOME, ".claude")
@@ -64,6 +80,11 @@ const ICON_CODE = ""
 const ICON_SCHEDULE = "󰥔"
 
 const SEL_COLOR = "#FF8C00"
+// Rows taken around each list, plus one spare: a frame as tall as the terminal
+// makes Ink clear the whole screen on every update.
+const HEADER_ROWS = 8
+const CLEAN_CHROME_ROWS = 7
+const FILL_INTERVAL = 80
 const TABS: Tab[] = ["code", "chat", "schedule"]
 const TAB_LABEL: Record<Tab, string> = {
   code: "Code",
@@ -94,6 +115,8 @@ type Session = {
   hasClaudeMd?: boolean
   pinned?: boolean
   tag?: string
+  // Set until the transcript has been read: title and prompt are still unknown.
+  unread?: TranscriptFile
 }
 
 type DisplayItem =
@@ -108,12 +131,6 @@ type DisplayItem =
     }
   | { kind: "session"; session: Session }
   | { kind: "tag-header"; label: string; expanded: boolean; count: number }
-
-type CleanItem = {
-  label: string
-  reason: string
-  execute: () => void
-}
 
 let sessionPreload: Promise<Session[]> | null = null
 
@@ -185,61 +202,6 @@ const removeFromClaudeJson = (dir: string) => {
 const toProjectDirName = (absPath: string) =>
   absPath.replace(/[^a-zA-Z0-9]/g, "-")
 
-const normaliseSessionText = (value: string) =>
-  value
-    .trim()
-    .replace(/^#+\s+/, "")
-    .replace(/^[-*+]\s+(?:\[[ xX]\]\s*)?/, "")
-    .replace(/[*_`]+/g, "")
-    .replace(/\s+/g, " ")
-    .slice(0, 200)
-
-const readFirstPrompt = (filePath: string): string => {
-  try {
-    const content = readFileSync(filePath, "utf8")
-    const lines = content.split("\n")
-    let count = 0
-    for (const line of lines) {
-      if (!line.trim()) continue
-      if (++count > 200) break
-      try {
-        const obj = JSON.parse(line)
-        if (
-          obj.type === "user" &&
-          typeof obj.message?.content === "string" &&
-          !obj.message.content.startsWith("<") &&
-          !obj.message.content.includes("tool_use_id")
-        ) {
-          return normaliseSessionText(obj.message.content)
-        }
-      } catch {}
-    }
-  } catch {}
-  return ""
-}
-
-const readSessionTitle = (filePath: string): string => {
-  try {
-    const content = readFileSync(filePath, "utf8")
-    const lines = content.split("\n")
-    let title = ""
-    for (const line of lines) {
-      if (!line.trim()) continue
-      try {
-        const obj = JSON.parse(line)
-        if (obj.type !== "custom-title") continue
-        const value =
-          obj.customTitle ?? obj.sessionTitle ?? obj.title ?? obj.name
-        if (typeof value === "string" && value.trim()) {
-          title = normaliseSessionText(value)
-        }
-      } catch {}
-    }
-    return title
-  } catch {}
-  return ""
-}
-
 const buildSessionLabel = (
   sessionTitle: string,
   firstPrompt: string,
@@ -249,6 +211,29 @@ const buildSessionLabel = (
     return `${sessionTitle} — ${firstPrompt}`
   }
   return sessionTitle || firstPrompt || fallback
+}
+
+const withMeta = (session: Session, meta: TranscriptMeta): Session => ({
+  ...session,
+  unread: undefined,
+  label: buildSessionLabel(
+    meta.title,
+    meta.prompt,
+    session.projectLabel ?? session.label,
+  ),
+  title: meta.title || undefined,
+  prompt: meta.prompt || undefined,
+})
+
+const sessionKey = (session: Session) =>
+  `${session.dir}\0${session.sessionId ?? ""}`
+
+const itemKey = (item: DisplayItem | undefined) => {
+  if (!item) return undefined
+  if (item.kind === "session") return `session:${sessionKey(item.session)}`
+  if (item.kind === "header") return `header:${item.dir}`
+  if (item.kind === "tag-header") return `tag:${item.label}`
+  return "new"
 }
 
 const loadSessionLabels = (): Record<string, string> => {
@@ -302,6 +287,8 @@ const saveSessionTag = (dir: string, tag: string) => {
   writeFileSync(SESSION_TAGS_FILE, JSON.stringify(tags, null, 2))
 }
 
+// Lists every session from file names and dates alone, so the rows and their order
+// are complete and final at once. Titles and prompts come later, from `unread`.
 const loadSessions = async (): Promise<Session[]> => {
   const sessions: Session[] = []
 
@@ -331,17 +318,14 @@ const loadSessions = async (): Promise<Session[]> => {
               jsonlFiles.map(async (f: string) => {
                 try {
                   const jsonlPath = join(claudeProjectDir, f)
-                  const mtime = (await stat(jsonlPath)).mtimeMs / 1000
+                  const { mtimeMs, size } = await stat(jsonlPath)
+                  const mtime = mtimeMs / 1000
                   const sessionId = f.replace(".jsonl", "")
-                  const firstPrompt =
-                    type === "code" ? readFirstPrompt(jsonlPath) : ""
-                  const title =
-                    type === "code" ? readSessionTitle(jsonlPath) : ""
+                  const transcript = { path: jsonlPath, mtime, size }
                   sessions.push({
                     dir: cwd,
-                    label: buildSessionLabel(title, firstPrompt, projectLabel),
-                    title: title || undefined,
-                    prompt: firstPrompt || undefined,
+                    label: projectLabel,
+                    unread: type === "code" ? transcript : undefined,
                     path: shortPath,
                     type,
                     mtime,
@@ -392,8 +376,7 @@ const loadSessions = async (): Promise<Session[]> => {
       (s.sessionId && labelOverrides[s.sessionId]) || labelOverrides[s.dir]
     if (override) {
       s.label = override
-      s.title = undefined
-      s.prompt = undefined
+      s.unread = undefined
     }
   }
 
@@ -406,7 +389,14 @@ const loadSessions = async (): Promise<Session[]> => {
     }
   }
 
-  return sessions.sort((a, b) => b.mtime - a.mtime)
+  return sessions
+    .map((s) => {
+      const meta = s.unread && knownMeta(s.unread)
+      return meta ? withMeta(s, meta) : s
+    })
+    .sort(
+      (a, b) => b.mtime - a.mtime || sessionKey(a).localeCompare(sessionKey(b)),
+    )
 }
 
 const findCleanItems = async (): Promise<CleanItem[]> => {
@@ -414,26 +404,36 @@ const findCleanItems = async (): Promise<CleanItem[]> => {
 
   if (!existsSync(CLAUDE_JSON)) return items
 
-  let projects: Record<string, unknown> = {}
+  // Without the list of projects every history would look orphaned.
+  let projects: Record<string, unknown> | undefined
   try {
-    projects = JSON.parse(readFileSync(CLAUDE_JSON, "utf8")).projects ?? {}
-  } catch {
-    return items
-  }
+    projects = JSON.parse(readFileSync(CLAUDE_JSON, "utf8")).projects
+  } catch {}
+  if (!projects) return items
 
   const projectPaths = Object.keys(projects)
+  // Different paths can share one history folder (`a-b` and `a/b`). Such a folder
+  // is never removed on behalf of one of them.
+  const owners = new Map<string, number>()
+  for (const cwd of projectPaths) {
+    const name = toProjectDirName(cwd)
+    owners.set(name, (owners.get(name) ?? 0) + 1)
+  }
 
   for (const cwd of projectPaths) {
     const projectDir = join(CLAUDE_PROJECTS, toProjectDirName(cwd))
     const shortCwd = cwd.replace(HOME, "~")
+    const isShared = owners.get(toProjectDirName(cwd))! > 1
 
     if (!existsSync(cwd)) {
       items.push({
+        id: `ghost:${cwd}`,
         label: shortCwd,
         reason: "ghost (directory deleted)",
         execute: () => {
           removeFromClaudeJson(cwd)
-          if (existsSync(projectDir)) execSync(`trash "${projectDir}"`)
+          if (!isShared && existsSync(projectDir))
+            execSync(`trash "${projectDir}"`)
         },
       })
       continue
@@ -441,6 +441,7 @@ const findCleanItems = async (): Promise<CleanItem[]> => {
 
     if (!existsSync(projectDir)) {
       items.push({
+        id: `no-history:${cwd}`,
         label: shortCwd,
         reason: "no history",
         execute: () => removeFromClaudeJson(cwd),
@@ -454,11 +455,12 @@ const findCleanItems = async (): Promise<CleanItem[]> => {
       )
       if (!jsonlFiles.length)
         items.push({
+          id: `no-history:${cwd}`,
           label: shortCwd,
           reason: "no history",
           execute: () => {
             removeFromClaudeJson(cwd)
-            execSync(`trash "${projectDir}"`)
+            if (!isShared) execSync(`trash "${projectDir}"`)
           },
         })
     } catch {}
@@ -471,6 +473,7 @@ const findCleanItems = async (): Promise<CleanItem[]> => {
         if (!knownDirNames.has(dir)) {
           const fullPath = join(CLAUDE_PROJECTS, dir)
           items.push({
+            id: `orphan:${dir}`,
             label: fullPath.replace(HOME, "~"),
             reason: "orphaned history",
             execute: () => execSync(`trash "${fullPath}"`),
@@ -481,6 +484,20 @@ const findCleanItems = async (): Promise<CleanItem[]> => {
   }
 
   return items
+}
+
+const hasPrompt = async (claudeProjectDir: string) => {
+  if (!existsSync(claudeProjectDir)) return false
+  for (const file of readdirSync(claudeProjectDir)) {
+    if (!file.endsWith(".jsonl")) continue
+    try {
+      if (await readPromptFrom(join(claudeProjectDir, file))) return true
+    } catch {
+      // Unreadable is not empty: a wrong "no" here bins the chat folder.
+      return true
+    }
+  }
+  return false
 }
 
 const deleteSession = (session: Session) => {
@@ -511,21 +528,34 @@ const ensureClaudeJsonProject = (dir: string) => {
   } catch {}
 }
 
-const analyzeSessionMove = (
+type MoveAnalysis = { lineCount: number; embeddedRefs: number }
+
+const ANALYSIS_SLICE = 4 * 1024 * 1024
+
+// Hands the event loop back between slices, so keys keep working on a large
+// transcript.
+const analyzeSessionMove = async (
   sessionId: string,
   fromDir: string,
-): { lineCount: number; embeddedRefs: number } => {
+): Promise<MoveAnalysis> => {
   try {
-    const srcPath = join(
-      CLAUDE_PROJECTS,
-      toProjectDirName(fromDir),
-      `${sessionId}.jsonl`,
+    const content = await readFile(
+      join(CLAUDE_PROJECTS, toProjectDirName(fromDir), `${sessionId}.jsonl`),
     )
-    const lines = readFileSync(srcPath, "utf8")
-      .split("\n")
-      .filter((l) => l.trim())
+    let lineCount = 0
     let embeddedRefs = 0
-    for (const line of lines) {
+    let sliceStart = 0
+    for (let start = 0; start < content.length;) {
+      const newline = content.indexOf("\n", start)
+      const end = newline === -1 ? content.length : newline
+      const line = content.toString("utf8", start, end)
+      start = end + 1
+      if (start - sliceStart > ANALYSIS_SLICE) {
+        sliceStart = start
+        await nextTurn()
+      }
+      if (!line.trim()) continue
+      lineCount++
       const occurrences = line.split(fromDir).length - 1
       let cwd: unknown
       try {
@@ -533,7 +563,7 @@ const analyzeSessionMove = (
       } catch {}
       embeddedRefs += Math.max(0, occurrences - (cwd === fromDir ? 1 : 0))
     }
-    return { lineCount: lines.length, embeddedRefs }
+    return { lineCount, embeddedRefs }
   } catch {
     return { lineCount: 0, embeddedRefs: 0 }
   }
@@ -709,62 +739,57 @@ const contextHints = (item: DisplayItem | undefined): [string, string][] => {
   return nav
 }
 
-const Hint = ({ pairs }: { pairs: [string, string][] }) => (
-  <Box gap={2}>
-    {pairs.map(([key, desc]) => (
-      <Box key={key} gap={1}>
-        <Text color="white">{key}</Text>
-        <Text dimColor>{desc}</Text>
-      </Box>
-    ))}
-  </Box>
-)
+// Every view indents its content by two cells on each side.
+const CONTENT_PADDING = 4
 
-const CleanConfirm = ({
+const Hint = ({ pairs }: { pairs: HintPair[] }) => {
+  const { columns } = useWindowSize()
+  return (
+    <Box gap={HINT_GAP}>
+      {fitHints(pairs, columns - CONTENT_PADDING).map(([key, desc]) => (
+        <Box key={key} gap={1}>
+          <Text color="white">{key}</Text>
+          <Text dimColor>{desc}</Text>
+        </Box>
+      ))}
+    </Box>
+  )
+}
+
+const REASON_COLOR: Record<string, string> = {
+  "ghost (directory deleted)": "red",
+  "no history": "yellow",
+  "orphaned history": "magenta",
+}
+
+const CleanList = ({
   items,
+  height,
   onConfirm,
   onCancel,
 }: {
-  items: CleanItem[] | null
+  items: CleanItem[]
+  height: number
   onConfirm: (selected: CleanItem[]) => void
   onCancel: () => void
 }) => {
-  const groups = items
-    ? [...new Map(items.map((item) => [item.reason, item.reason])).keys()]
-    : []
+  const rows = useMemo(() => cleanRows(items), [items])
+  const [state, setState] = useState(() => initialCleanState(items))
+  // Keys can arrive faster than renders; each one must see the last one's effect.
+  const latest = useRef(state)
+  const update = (next: CleanState) => {
+    latest.current = next
+    setState(next)
+  }
 
-  const [cursor, setCursor] = useState(0)
-  const [selected, setSelected] = useState<Set<string>>(new Set())
-
-  useEffect(() => {
-    if (groups.length) setSelected(new Set(groups))
-  }, [items])
-
-  useInput(
-    (input, key) => {
-      if (!items) return
-      if (key.upArrow) setCursor((c) => Math.max(0, c - 1))
-      if (key.downArrow) setCursor((c) => Math.min(groups.length - 1, c + 1))
-      if (input === " ")
-        setSelected((s) => {
-          const next = new Set(s)
-          const reason = groups[cursor]
-          if (next.has(reason)) next.delete(reason)
-          else next.add(reason)
-          return next
-        })
-      if (input === "a")
-        setSelected((s) =>
-          s.size === groups.length ? new Set() : new Set(groups),
-        )
-      if (input === "y")
-        onConfirm(items.filter((item) => selected.has(item.reason)))
-      if (input === "n" || key.escape) onCancel()
-    },
-    { isActive: !!items },
-  )
-
-  if (!items) return <Text dimColor> scanning…</Text>
+  useInput((input, key) => {
+    if (key.upArrow) update(moveClean(latest.current, rows, -1))
+    if (key.downArrow) update(moveClean(latest.current, rows, 1))
+    if (input === " ") update(toggleCleanRow(latest.current, rows))
+    if (input === "a") update(toggleAllClean(latest.current, items))
+    if (input === "y") onConfirm(selectedCleanItems(latest.current, items))
+    if (input === "n" || key.escape) onCancel()
+  })
 
   if (!items.length)
     return (
@@ -776,57 +801,50 @@ const CleanConfirm = ({
       </Box>
     )
 
-  const REASON_COLOR: Record<string, string> = {
-    "ghost (directory deleted)": "red",
-    "no history": "yellow",
-    "orphaned history": "magenta",
-  }
-
-  const countByReason = items.reduce<Record<string, number>>((acc, item) => {
-    acc[item.reason] = (acc[item.reason] ?? 0) + 1
-    return acc
-  }, {})
-
-  const itemsByReason = items.reduce<Record<string, CleanItem[]>>(
-    (acc, item) => {
-      ;(acc[item.reason] ??= []).push(item)
-      return acc
-    },
-    {},
-  )
+  const { start, items: visible } = windowed(rows, state.cursor, height)
+  const selectedCount = selectedCleanItems(state, items).length
 
   return (
     <Box flexDirection="column" paddingX={2} paddingY={1}>
-      <Text bold>Clean up</Text>
+      <Box gap={2}>
+        <Text bold>Clean up</Text>
+        <Text>
+          {selectedCount} of {items.length} selected
+        </Text>
+        {rows.length > visible.length && (
+          <Text dimColor>
+            rows {start + 1}–{start + visible.length} of {rows.length}
+          </Text>
+        )}
+      </Box>
       <Box flexDirection="column" marginTop={1}>
-        {groups.map((reason, i) => {
-          const sel = i === cursor
-          const checked = selected.has(reason)
-          const color = REASON_COLOR[reason] ?? "white"
+        {visible.map((row, vi) => {
+          const sel = start + vi === state.cursor
+          const isGroup = row.kind === "group"
+          const ids = isGroup ? row.ids : [row.item.id]
+          const reason = isGroup ? row.reason : row.item.reason
+          const checked = ids.filter((id) => state.selected.has(id)).length
+          const mark =
+            checked === 0 ? "[ ]" : checked === ids.length ? "[x]" : "[-]"
+          const color = checked ? (REASON_COLOR[reason] ?? "white") : "gray"
           return (
-            <Box key={reason} flexDirection="column" marginTop={i > 0 ? 1 : 0}>
-              <Box gap={2}>
-                <Text color={sel ? "cyan" : "gray"}>{sel ? "›" : " "}</Text>
-                <Text color={checked ? color : "gray"}>
-                  {checked ? "[x]" : "[ ]"}
-                </Text>
-                <Text color={checked ? color : "gray"} bold={checked}>
-                  {reason}
-                </Text>
-                <Text color={checked ? color : "gray"} dimColor>
-                  {countByReason[reason]}
+            <Box key={isGroup ? `group:${reason}` : row.item.id} gap={1}>
+              <Text color={sel ? "cyan" : "gray"}>{sel ? "›" : " "}</Text>
+              <Box flexShrink={0} paddingLeft={isGroup ? 0 : 2}>
+                <Text color={color}>{mark}</Text>
+              </Box>
+              <Box flexGrow={1} flexShrink={1} minWidth={0}>
+                <Text
+                  color={isGroup ? color : sel ? "cyan" : undefined}
+                  bold={isGroup}
+                  dimColor={!isGroup && !sel && !checked}
+                  wrap="truncate-middle"
+                >
+                  {isGroup
+                    ? `${reason} · ${checked}/${ids.length}`
+                    : row.item.label}
                 </Text>
               </Box>
-              {itemsByReason[reason].map((item) => (
-                <Box key={item.label} paddingLeft={6} gap={1}>
-                  <Text color={checked ? color : "gray"} dimColor>
-                    │
-                  </Text>
-                  <Text color={checked ? "white" : "gray"} dimColor={!checked}>
-                    {item.label}
-                  </Text>
-                </Box>
-              ))}
             </Box>
           )
         })}
@@ -837,7 +855,7 @@ const CleanConfirm = ({
             ["↑↓", "nav"],
             ["space", "toggle"],
             ["a", "all"],
-            ["y", "confirm"],
+            ["y", `clean ${selectedCount}`],
             ["n / esc", "cancel"],
           ]}
         />
@@ -846,23 +864,49 @@ const CleanConfirm = ({
   )
 }
 
+// The scan is all or nothing: until it has finished there is no list to confirm.
+const CleanConfirm = ({
+  items,
+  ...rest
+}: {
+  items: CleanItem[] | null
+  height: number
+  onConfirm: (selected: CleanItem[]) => void
+  onCancel: () => void
+}) =>
+  items ? (
+    <CleanList items={items} {...rest} />
+  ) : (
+    <Text dimColor> scanning…</Text>
+  )
+
+const failedNotice = (failed: number) =>
+  `${failed} ${failed === 1 ? "entry" : "entries"} could not be removed`
+
 const CleanApp = () => {
   const { exit } = useApp()
+  const { rows } = useWindowSize()
   const [items, setItems] = useState<CleanItem[] | null>(null)
-  const [done, setDone] = useState(false)
+  const [failed, setFailed] = useState<number | null>(null)
 
   useEffect(() => {
     findCleanItems().then(setItems)
   }, [])
 
-  if (done) return <Text color="green"> done</Text>
+  if (failed !== null)
+    return failed ? (
+      <Text color="red"> {failedNotice(failed)}</Text>
+    ) : (
+      <Text color="green"> done</Text>
+    )
 
   return (
     <CleanConfirm
       items={items}
-      onConfirm={(selected) => {
-        for (const item of selected) item.execute()
-        setDone(true)
+      height={Math.max(1, rows - CLEAN_CHROME_ROWS)}
+      onConfirm={async (selected) => {
+        const result = await runClean(selected, findCleanItems)
+        setFailed(result.failed)
         setTimeout(exit, 300)
       }}
       onCancel={exit}
@@ -874,6 +918,10 @@ const App = () => {
   const { exit } = useApp()
   const { columns, rows } = useWindowSize()
   const [sessions, setSessions] = useState<Session[] | null>(null)
+  // The row a layer (delete, rename, tag) was opened on. Pinned, so rows that
+  // arrive or move underneath never redirect the action to another session.
+  const [targetKey, setTargetKey] = useState<string | null>(null)
+  const [notice, setNotice] = useState("")
   const [loadingIndex, setLoadingIndex] = useState(0)
   const [tab, setTab] = useState<Tab>(savedState.tab)
   const [mode, setMode] = useState<
@@ -915,10 +963,8 @@ const App = () => {
   )
   const [moveDestInput, setMoveDestInput] = useState("")
   const [browseDir, setBrowseDir] = useState<string>(HOME)
-  const [moveAnalysis, setMoveAnalysis] = useState<{
-    lineCount: number
-    embeddedRefs: number
-  } | null>(null)
+  const [moveAnalysis, setMoveAnalysis] = useState<MoveAnalysis | null>(null)
+  const analysisCount = useRef(0)
   const [moveResult, setMoveResult] = useState<{
     ok: boolean
     error?: string
@@ -935,11 +981,10 @@ const App = () => {
     "Almost there…",
   ]
 
-  useEffect(() => {
-    const p = sessionPreload ?? loadSessions()
-    sessionPreload = null
-    p.then(setSessions)
-  }, [])
+  const unreadCount = useMemo(
+    () => sessions?.filter((s) => s.unread).length ?? 0,
+    [sessions],
+  )
 
   useEffect(() => {
     if (sessions) return
@@ -950,16 +995,37 @@ const App = () => {
     return () => clearInterval(id)
   }, [sessions])
 
-  const CHROME_ROWS = 10
-  const listHeight = Math.max(1, rows - CHROME_ROWS)
+  // One row to spare: Ink also clears when a frame stops filling the terminal.
+  const CHROME_ROWS = 11
+  // "New chat" is followed by a blank row.
+  const listHeight = Math.max(1, rows - CHROME_ROWS - (tab === "chat" ? 1 : 0))
 
   const isListActive = mode === "list" && !!sessions
   // The filter needs the cursor to reset on a new term, but the cursor needs
   // the filtered length, so the reset reaches forward through a ref.
   const resetCursor = useRef(() => {})
+
+  // Several keys can arrive before the next render. The cursor is therefore also
+  // kept in a ref, and a key that acts on a row is ignored while the rows
+  // themselves are about to change, rather than land on the wrong session.
+  const [cursor, setCursorState] = useState(savedState.cursor)
+  const liveCursor = useRef(cursor)
+  const listChanging = useRef(false)
+  useLayoutEffect(() => {
+    listChanging.current = false
+  })
+  const setCursor = (next: number | ((current: number) => number)) => {
+    liveCursor.current =
+      typeof next === "function" ? next(liveCursor.current) : next
+    setCursorState(liveCursor.current)
+  }
+
   const filter = useFilterMode({
     isActive: isListActive,
-    onChange: () => resetCursor.current(),
+    onChange: () => {
+      listChanging.current = true
+      resetCursor.current()
+    },
   })
   const search = filter.term ?? ""
 
@@ -979,12 +1045,118 @@ const App = () => {
   )
 
   // ↑↓ always walk the list; j/k only when they are not letters in the term.
-  const { cursor, setCursor } = useListCursor(displayItems.length, {
-    initial: savedState.cursor,
-    vimKeys: !filter.typing,
-    isActive: isListActive,
-  })
+  useInput(
+    (input, key) => {
+      const last = Math.max(0, displayItems.length - 1)
+      if (key.upArrow || (input === "k" && !filter.typing))
+        setCursor((c) => Math.max(0, c - 1))
+      if (key.downArrow || (input === "j" && !filter.typing))
+        setCursor((c) => Math.min(last, c + 1))
+    },
+    { isActive: isListActive },
+  )
+  const itemUnderCursor = () =>
+    listChanging.current ? undefined : displayItems[liveCursor.current]
   resetCursor.current = () => setCursor(0)
+
+  const view = useRef({
+    displayItems,
+    cursor,
+    build: (_: Session[]) => displayItems,
+  })
+  view.current = {
+    displayItems,
+    cursor,
+    build: (next) =>
+      buildDisplayItems(
+        tab,
+        next,
+        search,
+        expandedProjects,
+        expandedTags,
+        codeFilter,
+      ),
+  }
+
+  const sessionsRef = useRef<Session[] | null>(null)
+  const updateSessions = (change: (current: Session[]) => Session[]) => {
+    sessionsRef.current = change(sessionsRef.current ?? [])
+    setSessions(sessionsRef.current)
+  }
+
+  // New data may add rows above the cursor, when a filter starts matching titles
+  // that have just been read. The cursor follows its row, and so does the scroll,
+  // except at the very top, where new rows should come into view.
+  const updateSessionsInPlace = (change: (current: Session[]) => Session[]) => {
+    const { displayItems: before, cursor: from, build } = view.current
+    updateSessions(change)
+    const key = itemKey(before[from])
+    const after = build(sessionsRef.current!)
+    const to = after.findIndex((i) => itemKey(i) === key)
+    if (to === -1 || to === from) return
+    setCursor((c) => Math.max(0, c + to - from))
+    const lastOffset = Math.max(0, after.length - listHeight)
+    setScrollOffset((o) =>
+      o === 0 ? 0 : Math.max(0, Math.min(lastOffset, o + to - from)),
+    )
+  }
+
+  const isMounted = useRef(true)
+  const arrived = useRef(new Map<string, TranscriptMeta>())
+  const fillTimer = useRef<NodeJS.Timeout | null>(null)
+  const loadCount = useRef(0)
+
+  const fill = () => {
+    fillTimer.current = null
+    const metas = arrived.current
+    arrived.current = new Map()
+    updateSessionsInPlace((current) =>
+      current.map((s) => {
+        const meta = s.unread && metas.get(s.unread.path)
+        return meta ? withMeta(s, meta) : s
+      }),
+    )
+  }
+
+  const reload = async (loading: Promise<Session[]> = loadSessions()) => {
+    const load = ++loadCount.current
+    const loaded = await loading
+    if (!isMounted.current || load !== loadCount.current) return
+    updateSessionsInPlace(() => loaded)
+    for (const { unread } of loaded) {
+      if (!unread) continue
+      void requestMeta(unread).then((meta) => {
+        if (!isMounted.current) return
+        arrived.current.set(unread.path, meta)
+        fillTimer.current ??= setTimeout(fill, FILL_INTERVAL)
+      })
+    }
+  }
+
+  useEffect(() => {
+    isMounted.current = true
+    void reload(sessionPreload ?? undefined)
+    sessionPreload = null
+    return () => {
+      isMounted.current = false
+      if (fillTimer.current) clearTimeout(fillTimer.current)
+    }
+  }, [])
+
+  const moveTarget =
+    sessions?.find(
+      (s) => moveSessionSel && sessionKey(s) === sessionKey(moveSessionSel),
+    ) ?? moveSessionSel
+  const moveLabel = moveTarget?.unread ? "reading…" : moveTarget?.label
+
+  const target = sessions?.find((s) => sessionKey(s) === targetKey) ?? null
+  const openOn = (
+    session: Session,
+    next: "confirm-delete" | "rename" | "tag",
+  ) => {
+    setTargetKey(sessionKey(session))
+    setMode(next)
+  }
 
   const moveFolders = useMemo(
     () =>
@@ -1037,26 +1209,18 @@ const App = () => {
 
   const cycleTab = (dir: 1 | -1) => {
     const next = TABS[(TABS.indexOf(tab) + dir + TABS.length) % TABS.length]!
+    listChanging.current = true
     setTab(next)
     filter.clear()
     setCodeFilter("all")
   }
 
   const doOpen = (session: Session) => {
-    savedState = { tab, cursor }
-    const isChat = session.type === "chat"
+    savedState = { tab, cursor: liveCursor.current }
     pendingAction = {
-      type: isChat
-        ? session.claudeProjectDir
-          ? "open"
-          : "new"
-        : session.sessionId
-          ? "resume"
-          : session.claudeProjectDir
-            ? "open"
-            : "new",
+      type: session.sessionId ? "resume" : "new",
       dir: session.dir,
-      sessionId: !isChat ? session.sessionId : undefined,
+      sessionId: session.sessionId,
     }
     exit()
   }
@@ -1074,7 +1238,7 @@ const App = () => {
       if (key.tab) cycleTab(1)
 
       if (key.return) {
-        const item = displayItems[cursor]
+        const item = itemUnderCursor()
         if (!item) return
         if (item.kind === "new") {
           setMode("new")
@@ -1086,13 +1250,15 @@ const App = () => {
         }
       }
       if (input === " ") {
-        const item = displayItems[cursor]
+        const item = itemUnderCursor()
+        if (item?.kind === "header" || item?.kind === "tag-header")
+          listChanging.current = true
         if (item?.kind === "header") toggleExpand(item.dir)
         if (item?.kind === "tag-header") toggleExpandTag(item.label)
       }
       if (input === "d") {
-        const item = displayItems[cursor]
-        if (item?.kind === "session") setMode("confirm-delete")
+        const item = itemUnderCursor()
+        if (item?.kind === "session") openOn(item.session, "confirm-delete")
         if (item?.kind === "header") {
           const groupSessions = sessions!.filter((s) => s.dir === item.dir)
           setDeleteAllTarget({
@@ -1104,17 +1270,17 @@ const App = () => {
         }
       }
       if (input === "r") {
-        const item = displayItems[cursor]
+        const item = itemUnderCursor()
         if (
           item?.kind === "session" &&
           (item.session.type === "chat" || item.session.sessionId)
         ) {
-          setRenameValue(item.session.label)
-          setMode("rename")
+          setRenameValue(item.session.unread ? "" : item.session.label)
+          openOn(item.session, "rename")
         }
       }
       if (input === "f") {
-        const item = displayItems[cursor]
+        const item = itemUnderCursor()
         const dir =
           item?.kind === "session" && item.session.type === "chat"
             ? item.session.dir
@@ -1122,7 +1288,7 @@ const App = () => {
         if (dir) spawnSync("open", [dir])
       }
       if (input === "m") {
-        const item = displayItems[cursor]
+        const item = itemUnderCursor()
         if (item?.kind === "session" && item.session.hasClaudeMd) {
           try {
             const content = readFileSync(
@@ -1136,36 +1302,36 @@ const App = () => {
         }
       }
       if (input === "p") {
-        const item = displayItems[cursor]
+        const item = itemUnderCursor()
         if (item?.kind === "session" && item.session.type === "chat") {
           toggleSessionPin(item.session.dir)
-          setSessions((prev) =>
-            prev
-              ? prev.map((s) =>
-                  s.dir === item.session.dir ? { ...s, pinned: !s.pinned } : s,
-                )
-              : prev,
+          updateSessions((prev) =>
+            prev.map((s) =>
+              s.dir === item.session.dir ? { ...s, pinned: !s.pinned } : s,
+            ),
           )
         }
       }
       if (input === "t") {
-        const item = displayItems[cursor]
+        const item = itemUnderCursor()
         if (item?.kind === "session" && item.session.type === "chat") {
           setTagValue(item.session.tag ?? "")
-          setMode("tag")
+          openOn(item.session, "tag")
         }
       }
       if (input === "n" && tab === "code") {
+        listChanging.current = true
         setCodeFilter((f) => (f === "all" ? "named" : "all"))
         setCursor(0)
       }
       if (input === "C") {
         setCleanItems(null)
+        setNotice("")
         setMode("clean-confirm")
         findCleanItems().then(setCleanItems)
       }
       if (input === "M") {
-        const item = displayItems[cursor]
+        const item = itemUnderCursor()
         if (
           item?.kind === "session" &&
           item.session.type === "code" &&
@@ -1193,18 +1359,12 @@ const App = () => {
 
   useInput(
     (input, key) => {
-      if (input === "y") {
-        const item = displayItems[cursor]
-        if (item?.kind === "session") {
-          deleteSession(item.session)
-          setSessions((s) =>
-            s!.filter(
-              (x) =>
-                !(
-                  x.dir === item.session.dir &&
-                  x.sessionId === item.session.sessionId
-                ),
-            ),
+      // Nothing is confirmed before the screen can say what it is.
+      if (input === "y" && !target?.unread) {
+        if (target) {
+          deleteSession(target)
+          updateSessions((current) =>
+            current.filter((s) => sessionKey(s) !== targetKey),
           )
           setCursor((c) => Math.max(0, c - 1))
         }
@@ -1226,7 +1386,9 @@ const App = () => {
           } catch {}
         removeFromClaudeJson(deleteAllTarget.dir)
         removeSessionLabel(deleteAllTarget.dir)
-        setSessions((s) => s!.filter((x) => x.dir !== deleteAllTarget.dir))
+        updateSessions((current) =>
+          current.filter((s) => s.dir !== deleteAllTarget.dir),
+        )
         setCursor((c) => Math.max(0, c - 1))
         setDeleteAllTarget(null)
         setMode("list")
@@ -1261,10 +1423,14 @@ const App = () => {
   const goToMoveConfirm = (toDir: string) => {
     if (!moveSessionSel?.sessionId) return
     setMoveToDir(toDir)
-    setMoveAnalysis(
-      analyzeSessionMove(moveSessionSel.sessionId, moveSessionSel.dir),
-    )
+    setMoveAnalysis(null)
     setMode("move-confirm")
+    const analysis = ++analysisCount.current
+    void analyzeSessionMove(moveSessionSel.sessionId, moveSessionSel.dir).then(
+      (result) => {
+        if (analysis === analysisCount.current) setMoveAnalysis(result)
+      },
+    )
   }
 
   useInput(
@@ -1319,6 +1485,9 @@ const App = () => {
 
   useInput(
     (input, key) => {
+      if (input === "n" || key.escape) setMode("move-dest")
+      // The screen must first say what moves, and what the move leaves behind.
+      if (moveTarget?.unread || !moveAnalysis) return
       if (input === "y" && moveSessionSel?.sessionId && moveToDir) {
         const result = moveSession(
           moveSessionSel.sessionId,
@@ -1326,10 +1495,9 @@ const App = () => {
           moveToDir,
         )
         setMoveResult(result)
-        if (result.ok) loadSessions().then(setSessions)
+        if (result.ok) void reload()
         setMode("move-done")
       }
-      if (input === "n" || key.escape) setMode("move-dest")
     },
     { isActive: mode === "move-confirm" },
   )
@@ -1353,6 +1521,15 @@ const App = () => {
     mode === "list"
       ? displayItems.slice(scrollOffset, scrollOffset + listHeight)
       : []
+
+  const deleteAllKeys = new Set(deleteAllTarget?.sessions.map(sessionKey))
+  const deleteAllSessions =
+    sessions?.filter((s) => deleteAllKeys.has(sessionKey(s))) ?? []
+  const deleteAllVisible = deleteAllSessions.slice(
+    0,
+    Math.max(1, listHeight - 5),
+  )
+  const deleteAllHidden = deleteAllSessions.length - deleteAllVisible.length
 
   const renderContent = () => {
     if (!sessions)
@@ -1392,8 +1569,7 @@ const App = () => {
       )
 
     if (mode === "rename") {
-      const item = displayItems[cursor]
-      const session = item?.kind === "session" ? item.session : null
+      const session = target
       return (
         <Box flexDirection="column" paddingX={2}>
           <Text bold>Rename</Text>
@@ -1415,18 +1591,23 @@ const App = () => {
                   return
                 }
                 saveSessionLabel(key, val.trim())
-                setSessions((prev) =>
-                  prev
-                    ? prev.map((s) =>
-                        (
-                          session.type === "chat"
-                            ? s.dir === session.dir
-                            : s.sessionId === session.sessionId
-                        )
-                          ? { ...s, label: val.trim() }
-                          : s,
-                      )
-                    : prev,
+                // A chosen name stands alone, as it does after a reload.
+                updateSessions((prev) =>
+                  prev.map((s) =>
+                    (
+                      session.type === "chat"
+                        ? s.dir === session.dir
+                        : s.sessionId === session.sessionId
+                    )
+                      ? {
+                          ...s,
+                          label: val.trim(),
+                          title: undefined,
+                          prompt: undefined,
+                          unread: undefined,
+                        }
+                      : s,
+                  ),
                 )
                 setMode("list")
               }}
@@ -1440,8 +1621,7 @@ const App = () => {
     }
 
     if (mode === "tag") {
-      const item = displayItems[cursor]
-      const session = item?.kind === "session" ? item.session : null
+      const session = target
       return (
         <Box flexDirection="column" paddingX={2}>
           <Text bold>Tag</Text>
@@ -1457,14 +1637,12 @@ const App = () => {
                   return
                 }
                 saveSessionTag(session.dir, val)
-                setSessions((prev) =>
-                  prev
-                    ? prev.map((s) =>
-                        s.dir === session.dir
-                          ? { ...s, tag: val.trim() || undefined }
-                          : s,
-                      )
-                    : prev,
+                updateSessions((prev) =>
+                  prev.map((s) =>
+                    s.dir === session.dir
+                      ? { ...s, tag: val.trim() || undefined }
+                      : s,
+                  ),
                 )
                 setMode("list")
               }}
@@ -1480,14 +1658,13 @@ const App = () => {
     }
 
     if (mode === "confirm-delete") {
-      const item = displayItems[cursor]
-      const session = item?.kind === "session" ? item.session : null
+      const session = target
       return (
         <Box flexDirection="column" paddingX={2}>
           <Text>
             Remove{" "}
             <Text color="red" bold>
-              {session?.label ?? ""}
+              {session?.unread ? "reading…" : (session?.label ?? "")}
             </Text>
             ?
           </Text>
@@ -1524,12 +1701,12 @@ const App = () => {
             </Text>
           )}
           <Box flexDirection="column" marginTop={1}>
-            {deleteAllTarget.sessions.map((s) => (
+            {deleteAllVisible.map((s) => (
               <Box key={s.sessionId ?? s.label} gap={1}>
                 <Text color="gray">·</Text>
                 <Box flexGrow={1} flexShrink={1} minWidth={0}>
                   <Text dimColor wrap="truncate-end">
-                    {s.label}
+                    {s.unread ? "reading…" : s.label}
                   </Text>
                 </Box>
                 <Box flexShrink={0} minWidth={9} justifyContent="flex-end">
@@ -1537,6 +1714,9 @@ const App = () => {
                 </Box>
               </Box>
             ))}
+            {deleteAllHidden > 0 && (
+              <Text dimColor> and {deleteAllHidden} more</Text>
+            )}
           </Box>
           <Box marginTop={1}>
             <Hint
@@ -1601,7 +1781,7 @@ const App = () => {
       const { start, items } = windowed(rows, wizCursor, listHeight)
       return (
         <Box flexDirection="column" paddingX={2}>
-          {moveHeader(moveSessionSel?.label)}
+          {moveHeader(moveLabel)}
           <Text dimColor>in {browseDir.replace(HOME, "~")}</Text>
           <Box flexDirection="column" marginTop={1}>
             {items.map((row, vi) => {
@@ -1710,7 +1890,7 @@ const App = () => {
           <Text>
             Move{" "}
             <Text color={SEL_COLOR} bold>
-              {moveSessionSel.label}
+              {moveLabel}
             </Text>
             ?
           </Text>
@@ -1720,7 +1900,7 @@ const App = () => {
           </Box>
           <Box flexDirection="column" marginTop={1}>
             <Text dimColor>
-              rewrites cwd on {moveAnalysis?.lineCount ?? 0} lines · updates{" "}
+              rewrites cwd on {moveAnalysis?.lineCount ?? "…"} lines · updates{" "}
               {CLAUDE_JSON.replace(HOME, "~")}
             </Text>
             {refs > 0 && (
@@ -1767,10 +1947,12 @@ const App = () => {
       return (
         <CleanConfirm
           items={cleanItems}
-          onConfirm={(selected) => {
-            for (const item of selected) item.execute()
+          height={Math.max(1, rows - HEADER_ROWS - CLEAN_CHROME_ROWS)}
+          onConfirm={async (selected) => {
             setMode("list")
-            loadSessions().then(setSessions)
+            const { failed } = await runClean(selected, findCleanItems)
+            if (failed) setNotice(failedNotice(failed))
+            void reload()
           }}
           onCancel={() => setMode("list")}
         />
@@ -1868,7 +2050,11 @@ const App = () => {
                 <Text color={sel ? "green" : "gray"}>{sel ? "›" : "·"}</Text>
               )}
               <Box flexGrow={1} flexShrink={1} minWidth={0}>
-                {s.type === "code" && s.title && s.prompt ? (
+                {s.unread ? (
+                  <Text color={sel ? SEL_COLOR : undefined} dimColor={!sel}>
+                    reading…
+                  </Text>
+                ) : s.type === "code" && s.title && s.prompt ? (
                   <Text wrap="truncate-end">
                     <Text color={sel ? SEL_COLOR : "cyan"} bold>
                       {s.title}
@@ -1961,6 +2147,10 @@ const App = () => {
         {tab === "code" && codeFilter === "named" && (
           <Text color={SEL_COLOR}>named</Text>
         )}
+        {unreadCount > 0 && (
+          <Text dimColor>reading titles, {unreadCount} left</Text>
+        )}
+        {notice && <Text color="red">{notice}</Text>}
       </Box>
       {renderContent()}
     </Box>
@@ -2178,6 +2368,9 @@ if (process.argv[2] === "clean") {
 
     if (firstLaunch && !process.argv.includes("--no-banner")) {
       sessionPreload = loadSessions()
+      void sessionPreload.then((loaded) => {
+        for (const { unread } of loaded) if (unread) void requestMeta(unread)
+      })
       await runBanner()
       firstLaunch = false
     }
@@ -2192,6 +2385,7 @@ if (process.argv[2] === "clean") {
     if (!pendingAction) break
 
     const { type, dir, sessionId, name } = pendingAction
+    const isNewFolder = !existsSync(dir)
     mkdirSync(dir, { recursive: true })
     if (type === "new" && name) {
       const claudeMdPath = join(dir, "CLAUDE.md")
@@ -2201,20 +2395,15 @@ if (process.argv[2] === "clean") {
     const args =
       type === "resume" && sessionId
         ? ["--resume", sessionId]
-        : type === "open"
-          ? ["--continue"]
-          : name
-            ? ["--name", name]
-            : []
+        : name
+          ? ["--name", name]
+          : []
     spawnSync("claude", args, { stdio: "inherit" })
 
-    if (type === "new") {
+    // Only a folder made for this chat is taken back when nothing was said.
+    if (type === "new" && isNewFolder) {
       const claudeProjectDir = join(CLAUDE_PROJECTS, toProjectDirName(dir))
-      const hasConversation =
-        existsSync(claudeProjectDir) &&
-        readdirSync(claudeProjectDir)
-          .filter((f) => f.endsWith(".jsonl"))
-          .some((f) => readFirstPrompt(join(claudeProjectDir, f)) !== "")
+      const hasConversation = await hasPrompt(claudeProjectDir)
       if (!hasConversation) {
         try {
           execSync(`trash "${dir}"`)
@@ -2224,3 +2413,6 @@ if (process.argv[2] === "clean") {
     }
   }
 }
+
+// Titles may still be loading; nothing is left to wait for.
+process.exit()
